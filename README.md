@@ -10,6 +10,23 @@ LeaseCanvas is a loopback-safe DHCP-style lease laboratory written in Go. It all
 - A reply is emitted only after the corresponding journal frame has been synced.
 - A truncated final frame is removed on reopen; corruption before the tail stops recovery.
 
+## Per-customer quotas
+
+Multiple customers share each pool, and the operator may cap how many leases one customer (the canonical client id) holds simultaneously via the optional `quotas` config block:
+
+```json
+"quotas": {
+  "default": 8,
+  "customers": { "lab-client": 2 }
+}
+```
+
+- An outstanding offer or an unexpired active lease counts as one; renewals and retransmitted discovers/requests reuse the committed lease and never add usage.
+- The check and the offer commit are serialized, so concurrent new applications cannot push a customer past its limit.
+- Lowering a limit never revokes committed leases; it only rejects new offers until release or expiry brings usage below the limit.
+- Usage is derived from the journal-replayed lease store, never from separate counters, so balances reported by `state` (per-customer `limit`/`in_use`/`remaining`) are identical before and after a restart, for the customer and for everyone else.
+- Customers without a configured limit are unlimited; omitting `quotas` disables enforcement entirely.
+
 The project is not a privileged DHCP daemon and never configures host interfaces. Its binary protocol is deliberately private (`LCV1`) and intended for closed loopback experiments.
 
 ## Run
@@ -51,6 +68,7 @@ The destination must not already exist, which prevents an accidental second migr
 - `internal/relay`: hop validation, longest-prefix and circuit-aware pool selection.
 - `internal/leases`: lease generations, uniqueness indexes, offers and terminal transitions.
 - `internal/renew`: T1/T2/rebind decisions and absolute-expiry selection.
+- `internal/quota`: per-customer concurrent-lease limits derived from committed leases.
 - `internal/journal`: durable framed events, recovery, legacy reader and fault injection.
 - `internal/server`: journal-before-reply orchestration, UDP concurrency and sweeper.
 

@@ -17,6 +17,7 @@ import (
 	"leasecanvas/internal/journal"
 	"leasecanvas/internal/leases"
 	"leasecanvas/internal/pools"
+	"leasecanvas/internal/quota"
 	"leasecanvas/internal/relay"
 	"leasecanvas/internal/renew"
 	"leasecanvas/internal/wire"
@@ -34,6 +35,7 @@ type Config struct {
 	OfferSeconds      int64        `json:"offer_seconds"`
 	SweepMilliseconds int64        `json:"sweep_milliseconds"`
 	Pools             pools.Config `json:"pools"`
+	Quotas            quota.Limits `json:"quotas,omitempty"`
 }
 
 func LoadConfig(path string) (Config, error) {
@@ -59,6 +61,9 @@ func LoadConfig(path string) (Config, error) {
 	}
 	if c.SweepMilliseconds <= 0 {
 		c.SweepMilliseconds = 250
+	}
+	if _, err := c.Quotas.Normalize(); err != nil {
+		return Config{}, err
 	}
 	return c, nil
 }
@@ -91,6 +96,11 @@ func Open(cfg Config, clock Clock, audit io.Writer) (*Service, journal.ScanResul
 	if audit == nil {
 		audit = io.Discard
 	}
+	quotas, err := cfg.Quotas.Normalize()
+	if err != nil {
+		return nil, journal.ScanResult{}, err
+	}
+	cfg.Quotas = quotas
 	pm, err := pools.NewManager(cfg.Pools)
 	if err != nil {
 		return nil, journal.ScanResult{}, err
@@ -175,10 +185,20 @@ func (s *Service) Handle(m wire.Message, source netip.Addr) (wire.Message, error
 }
 
 func (s *Service) discover(m wire.Message, identity string, source netip.Addr, now time.Time) (wire.Message, error) {
-	if current, ok := s.leases.ByIdentity(identity); ok && current.State == leases.Active && now.Before(current.ExpiresAt) {
+	// A discover for an identity that already occupies a resource — an
+	// unexpired offer or an active lease — is a retransmission: return the
+	// committed lease instead of journaling a second offer. This keeps
+	// duplicate discovers from consuming extra pool capacity or quota.
+	if current, ok := s.leases.ByIdentity(identity); ok && current.Occupies(now) {
 		r := wire.Reply(m, wire.Offer)
 		s.fillReply(&r, current, now)
 		return r, nil
+	}
+	customer := quota.Customer(m.ClientID)
+	if limit, ok := s.cfg.Quotas.LimitFor(customer); ok {
+		if usage := s.quotaUsage(customer, now); usage >= limit {
+			return s.nak(m, fmt.Errorf("customer %s holds %d lease(s), quota is %d", customer, usage, limit)), nil
+		}
 	}
 	selection, err := relay.Select(s.pools, m, source)
 	if err != nil {
@@ -334,6 +354,28 @@ func (s *Service) fillReply(r *wire.Message, l leases.Lease, now time.Time) {
 	if l.T2At.After(now) {
 		r.T2Seconds = uint32(l.T2At.Sub(now) / time.Second)
 	}
+}
+
+// quotaUsage counts the customer's leases that occupy a resource at now:
+// outstanding offers and unexpired active leases. The count derives from the
+// journal-replayed store, so it is identical before and after a restart.
+// Callers must hold s.mu.
+func (s *Service) quotaUsage(customer string, now time.Time) int {
+	usage := 0
+	for _, l := range s.leases.Occupying(now) {
+		if quota.Customer(l.ClientID) == customer {
+			usage++
+		}
+	}
+	return usage
+}
+
+// QuotaReport derives every configured or currently-holding customer's
+// balance from committed leases.
+func (s *Service) QuotaReport() []quota.Balance {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return quota.Balances(s.cfg.Quotas, s.leases.Occupying(s.clock.Now()))
 }
 
 func (s *Service) Sweep() error {

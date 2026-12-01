@@ -4,6 +4,12 @@
   "journal_path": "var/leases.lcj",
   "offer_seconds": 30,
   "sweep_milliseconds": 250,
+  "quotas": {
+    "default": 8,
+    "customers": {
+      "lab-client": 2
+    }
+  },
   "pools": {
     "generation": 3,
     "pools": [

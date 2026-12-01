@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"leasecanvas/internal/leases"
+	"leasecanvas/internal/quota"
 )
 
 type PoolStatus struct {
@@ -16,12 +17,13 @@ type PoolStatus struct {
 	ExpiredButIndexed int    `json:"expired_but_indexed"`
 }
 type Status struct {
-	At             time.Time    `json:"at"`
-	ServerID       string       `json:"server_id"`
-	PoolGeneration uint64       `json:"pool_generation"`
-	Leases         int          `json:"leases"`
-	Pools          []PoolStatus `json:"pools"`
-	Problems       []string     `json:"problems,omitempty"`
+	At             time.Time       `json:"at"`
+	ServerID       string          `json:"server_id"`
+	PoolGeneration uint64          `json:"pool_generation"`
+	Leases         int             `json:"leases"`
+	Pools          []PoolStatus    `json:"pools"`
+	Quotas         []quota.Balance `json:"quotas,omitempty"`
+	Problems       []string        `json:"problems,omitempty"`
 }
 
 func (s *Service) Status() Status {
@@ -71,6 +73,7 @@ func (s *Service) Status() Status {
 		}
 		result.Pools = append(result.Pools, *p)
 	}
+	result.Quotas = quota.Balances(s.cfg.Quotas, s.leases.Occupying(now))
 	sort.Slice(result.Pools, func(i, j int) bool { return result.Pools[i].PoolID < result.Pools[j].PoolID })
 	sort.Strings(result.Problems)
 	return result
